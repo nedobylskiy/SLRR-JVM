@@ -75,10 +75,6 @@ const result = await jvm.invokeAsync(main, 'run');
 
 Java execution waits for each Promise before evaluating the next expression. Synchronous registrations also work through `constructAsync` and `invokeAsync`. Existing `construct` and `invoke` remain synchronous and fail explicitly if they encounter a native registered with `registerAsync`. Execute one Java call at a time on a JVM instance while using the async path; concurrent execution contexts are not isolated yet.
 
-Execution errors report the source line of the failing expression within each Java method call, including calls nested inside constructors.
-
-Host-owned static fields can be exposed with `jvm.natives.registerField(className, name, value)`. Source classes can inherit methods registered on a `java.lang` native parent, and Java arrays expose `length`. These are interpreter capabilities; the embedding game engine decides which SLRR native classes and fields to register.
-
 Host-native objects can be created from Java `new` expressions by registering a method named `<init>` for that class. The constructor callback returns a `JavaValue`; subsequent calls on that value dispatch to other registered methods of the same class.
 
 An SLRR resource literal assigned to an `int` retains its numeric ID in `value` and its pack identity in the optional `JavaValue.resource` field. By default the numeric value is the local ID. A host can supply `resolveResourceId(resource, sourcePath)` to encode the owning RPK's dependency slot; for example, a `cars:0x2Ar` literal in a source owned by `frontend.rpk` becomes `0x0003002A` when `cars.rpk` is dependency slot 3. This conversion also applies when storing the literal in an `int[]`. Arithmetic creates a new numeric value without the pack identity.
@@ -86,6 +82,41 @@ An SLRR resource literal assigned to an `int` retains its numeric ID in `value` 
 SLRR source calls can pass a floating numeric literal to an `int` parameter. The interpreter accepts that narrowing conversion during overload selection and truncates toward zero. By default a `float` variable or computed expression does not gain this implicit conversion. Set `allowNumericNarrowing: true` for game sources that pass a float variable to an int-only method, as `LoadingScreen.userWait()` does when calling `track(int)`. An exact `float` overload still wins when available.
 
 `allowNumericStringArguments: true` enables a source-call compatibility rule: an `int`, `float`, or `double` can match an interpreted `String` parameter and is converted to text. Numeric overloads still rank ahead of this conversion. The engine enables this for Garage's numeric `Slider.printValue(...)` calls, while the installed Slider source exposes `printValue(String)`. This is an explicit compatibility policy, not a confirmed general rule of the original compiler; it is disabled by default and does not loosen native method signatures.
+
+Execution errors report the source line of the failing expression within each Java method call, including calls nested inside constructors.
+
+Host-owned static fields can be exposed with `jvm.natives.registerField(className, name, value)`. Source classes can inherit methods registered on a `java.lang` native parent, and Java arrays expose `length`. These are interpreter capabilities; the embedding game engine decides which SLRR native classes and fields to register.
+
+`allowResourceHandleArguments: true` permits an interpreted `java.util.resource.ResourceRef` argument to match a `java.util.resource.GameRef` parameter. Original 2.2.1 `City.enter` passes a `ResourceRef[]` model entry to the five-argument `ParkingCar(GameRef, GameRef, Vector3, Ypr, int)` constructor this way. The wrapper and native resource identity are preserved; exact overloads still win. This host compatibility policy is disabled by default, is limited to source calls and these two types, and does not enable arbitrary Java downcasts or loosen native signatures.
+
+`isSourceReferenceCompatible(parameter, argument)` lets the host validate additional source reference views after normal Java assignability fails. The host receives a resolved parameter class name and an argument containing a Java object; primitive and null arguments do not use the hook. A successful match preserves that object's identity and ranks below normal exact/upcast matches. The game host uses this only to let an existing live native `car` resource match `Part`/`Chassis`, as original night-race scripts call `Vehicle(Part)` with an unscripted fake-racer `GameRef`. Resource templates, cameras and unrelated objects are rejected. Without the hook, normal Java downcast restrictions remain.
+
+
+## Method hooks
+
+`jvm.hooks` wraps host JavaScript around Java methods (source methods, static methods and natives) without changing the Java source:
+
+```ts
+const off = jvm.hooks.replace('game.Player.greet', call => call.value(`hello, ${call.args[0].value}`));
+jvm.hooks.before('game.Player.addMoney(int)', call => { call.args[0] = jv('int', Number(call.args[0].value) * 2); });
+jvm.hooks.after('game.Bank.store', (call, result) => jv('int', Number(result.value) + 1));
+jvm.hooks.around('game.Player.save', async call => { await backup(); return call.proceed(); });
+off(); // unhook
+```
+
+- **Target.** `'package.Class.method'` matches every overload; `'package.Class.method(int,String)'` matches one.
+- **Choosing the hook.** A hook belongs to the class that declares the selected implementation. Subclasses that inherit the method go through it; subclasses that override it do not.
+- **`call` object.** It carries:
+  - `receiver`, `args` (editable) and `parameters`;
+  - `result`: the declared result type, or undefined for natives;
+  - `proceed(args?)`: runs the next hook, and in the end the original method;
+  - `value(x)`: wraps a JS value as the declared result type.
+- **Return value.** A hook returns the call's result; `undefined` means `void`. A primitive result is converted the way a Java `return` converts it.
+- **Order.** Later hooks run outside earlier ones.
+- **Async.** On the `invokeAsync` path a hook may be async, and `proceed()` returns a Promise. On the synchronous path, a hook that returns a Promise fails with an explicit error.
+- **Non-blocking helpers.** `hooks.on(target, listener)` runs after the call and is never awaited, so it works on both paths; listener errors go to `hooks.onError`. `await hooks.next(target, filter?)` resolves on the next matching call and then unhooks itself.
+
+Constructors and field access cannot be hooked. The game uses these hooks for script mods; see SLRR_rev's `docs/script-mods.md`.
 
 ## Current limits
 
@@ -102,3 +133,8 @@ SLRR source calls can pass a floating numeric literal to an `int` parameter. The
 Async native callbacks receive an optional `continuation`. Its `ready` promise resolves when the calling Java method returns or explicitly yields. A thread host can schedule its first `run()` after this promise instead of guessing a startup delay. Ordinary asynchronous asset I/O does not release it.
 
 Blocking thread primitives such as `sleep` and `wait` should call `continuation?.yield()` before awaiting their host timer or notification. This releases deferred work in the current caller chain, allowing child threads to run while their parent sleeps. Continuations are per invocation, so unrelated suspended Java calls do not share a global startup barrier.
+
+
+### SLRR string concatenation
+
+For the SLRR script dialect, a null reference contributes an empty string to string concatenation (`+`). The original Mechanic source builds optional flags from an uninitialized `String flags;` and later appends that optional string to a part name. This differs from standard Java's literal `"null"` conversion. Null references themselves remain null, equality checks are unchanged, and an actual string containing `"null"` is preserved. Synchronous and asynchronous execution share this operator implementation.
